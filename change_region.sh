@@ -114,7 +114,7 @@ var COUNTRY={US:"USA",CA:"CAN",MX:"MEX",BR:"BRA",AR:"ARG",CL:"CHL",PE:"PER",CO:"
 var LANGGRP={US:"langSelUS",CA:"langSelUS",MX:"langSelUS",BR:"langSelBR",CN:"langSelCN",HK:"langSelHK",TW:"langSelTW",KR:"langSelKR",JP:"langSelJP",EU:"langSelEU"};
 var ci=area&0x7F, lc=(area>>7)&0x1F, hw=(area>>12)&0xF;
 var lcName=LC[lc]||"US", hwName=HW[hw]||"US";
-var cc=COUNTRY[lcName]||lcName;
+var cc=(area===3642)?"UKR":(COUNTRY[lcName]||lcName);
 var lg=LANGGRP[lcName]||"langSel"+lcName;
 console.log("[+] Decoded: ci="+ci+" lang="+lcName+" hw="+hwName+" country="+cc);
 var pb=require("palmbus"),h=createHandle(pb);

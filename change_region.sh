@@ -2,7 +2,7 @@
 # LG webOS TV region change / customized distribution
 # Based on: https://github.com/lennylxx/lg-geolock-bypass
 # Original author: lennylxx (2026). Modifications: 3642 -> UKR,
-# com.webos.settingsservice for settings read/write, and argument validation.
+# direct luna-send for country settings, and argument validation.
 #
 # MIT License
 # Copyright (c) 2026 lennylxx
@@ -26,6 +26,8 @@
 # For 3642: Area Option refers to the CS group; user-facing service country UKR
 # is selected separately. Broadcast Country may be a different setting.
 # LG Settings may reset country selection after reboot; always verify.
+# Changes (v1.1): all Settings Service read/write uses the luna-send CLI.
+# NVRAM and configd retain their working palmbus mechanisms.
 
 NODE_PATH=/usr/lib/node_modules:/usr/lib/nodejs
 export NODE_PATH
@@ -93,29 +95,96 @@ h.call("luna://com.webos.service.lowlevelstorage/setData",
 setTimeout(function(){console.error("[-] NVRAM operation timed out");process.exit(1);},7000);'
 }
 
-# Keep the original special-case US mapping; use the working settings service.
-set_configd_us() {
+# Keep the NVRAM and configd access via palmbus.  Settings Service access
+# deliberately uses luna-send, which has been tested on the target TV.
+set_config_values() {
+  LC_NAME="$1"
+  HW_NAME="$2"
+  CONTINENT_IDX="$3"
   node -e "$NODE_BOOTSTRAP"'
+var lc=process.argv[1],hw=process.argv[2],ci=parseInt(process.argv[3],10);
 var pb=require("palmbus"),h=createHandle(pb);
 h.call("luna://com.webos.service.config/setConfigs",
-  JSON.stringify({configs:{"tv.model.languageCountrySel":"US","tv.model.hwSettingGroup":"US","tv.model.continentIndx":10}}))
-.on("response",function(m){console.log("[+] configd: "+m.payload());});
-setTimeout(function(){
-  h.call("luna://com.webos.settingsservice/setSystemSettings",
-    JSON.stringify({category:"option",settings:{country:"USA",smartServiceCountryCode3:"USA",localeCountryGroup:"langSelUS"}}))
-  .on("response",function(m){
-    console.log("[+] settings: "+m.payload());
-    var r=JSON.parse(m.payload());process.exit(r.returnValue?0:1);
-  });
-},500);
-setTimeout(function(){console.error("[-] Settings timed out");process.exit(1);},5000);'
+  JSON.stringify({configs:{"tv.model.languageCountrySel":lc,"tv.model.hwSettingGroup":hw,"tv.model.continentIndx":ci}}))
+.on("response",function(m){
+  console.log("[+] configd: "+m.payload());
+  try { var r=JSON.parse(m.payload());process.exit(r.returnValue?0:1); }
+  catch(e) { console.error("[-] Invalid configd reply: "+e.message);process.exit(1); }
+});
+setTimeout(function(){console.error("[-] configd timed out");process.exit(1);},6000);' \
+    "$LC_NAME" "$HW_NAME" "$CONTINENT_IDX"
 }
 
-# Mappings other than US are best-effort; 3642 -> UKR is explicit.
+# Use the exact Settings Service URI tested via luna-send on LG webOS.
+SETTINGS_URI='luna://com.webos.settingsservice'
+
+read_country_settings() {
+  if ! command -v luna-send >/dev/null 2>&1; then
+    echo '[-] luna-send is not available on this TV.' >&2
+    return 1
+  fi
+  SETTINGS_READ="$(luna-send -n 1 -f \
+    "$SETTINGS_URI/getSystemSettings" \
+    '{"category":"option","keys":["country","smartServiceCountryCode3","localeCountryGroup"]}' 2>&1)"
+  READ_RC=$?
+  printf 'settings:       %s\n' "$SETTINGS_READ"
+  if [ "$READ_RC" -ne 0 ] || ! printf '%s\n' "$SETTINGS_READ" | grep -Eq '"returnValue"[[:space:]]*:[[:space:]]*true'; then
+    echo '[-] Could not read country settings through luna-send.' >&2
+    return 1
+  fi
+  return 0
+}
+
+# Directly set the country and read it back; do NOT modify NVRAM here.
+set_service_country() {
+  CC="$1"
+  LANG_GROUP="$2"
+  if ! command -v luna-send >/dev/null 2>&1; then
+    echo '[-] luna-send is not available; refusing to claim a settings update.' >&2
+    return 1
+  fi
+  # CC and LANG_GROUP are generated from the script's fixed country mappings.
+  SETTINGS_PAYLOAD="$(printf \
+    '{"category":"option","settings":{"country":"%s","smartServiceCountryCode3":"%s","localeCountryGroup":"%s"}}' \
+    "$CC" "$CC" "$LANG_GROUP")"
+  SETTINGS_WRITE="$(luna-send -n 1 -f \
+    "$SETTINGS_URI/setSystemSettings" "$SETTINGS_PAYLOAD" 2>&1)"
+  WRITE_RC=$?
+  printf '[+] settings write: %s\n' "$SETTINGS_WRITE"
+  if [ "$WRITE_RC" -ne 0 ] || ! printf '%s\n' "$SETTINGS_WRITE" | grep -Eq '"returnValue"[[:space:]]*:[[:space:]]*true'; then
+    echo '[-] setSystemSettings failed; NVRAM has NOT been rolled back.' >&2
+    return 1
+  fi
+  if ! read_country_settings; then
+    echo '[-] Settings write acknowledged, but read-back failed.' >&2
+    return 1
+  fi
+  # Check all three keys.  A successful API reply is not enough on its own.
+  for KEY in country smartServiceCountryCode3; do
+    if ! printf '%s\n' "$SETTINGS_READ" | grep -Eq '"'"$KEY"'"[[:space:]]*:[[:space:]]*"'"$CC"'"'; then
+      echo "[-] Read-back mismatch for $KEY (expected $CC)." >&2
+      return 1
+    fi
+  done
+  if ! printf '%s\n' "$SETTINGS_READ" | grep -Eq '"localeCountryGroup"[[:space:]]*:[[:space:]]*"'"$LANG_GROUP"'"'; then
+    echo "[-] Read-back mismatch for localeCountryGroup (expected $LANG_GROUP)." >&2
+    return 1
+  fi
+  echo "[+] Verified service country $CC / $LANG_GROUP via luna-send."
+  return 0
+}
+
+# Preserve the original US special case.
+set_configd_us() {
+  set_config_values US US 10 || return 1
+  set_service_country USA langSelUS
+}
+
+# The original area-code mappings are best-effort; 3642 explicitly maps to UKR.
 set_configd() {
   AREA="$1"
-  node -e "$NODE_BOOTSTRAP"'
-var area=parseInt("'"$AREA"'",10);
+  REGION_META="$(node -e '
+var area=parseInt(process.argv[1],10);
 var LC=["NORDIC","NON NORDIC","EAST EU","WEST EU","ETC EU","AJ","JA","IL","TW","CO","PA","CN","HK","KR","US","CA","MX","HN","BR","CL","PE","AR","EC","JP","EU","IR","PH","BW","CS"];
 var HW=["EU","AJ JA IL","TW CO","CN HK","KR","US","SA","JP"];
 var COUNTRY={US:"USA",CA:"CAN",MX:"MEX",BR:"BRA",AR:"ARG",CL:"CHL",PE:"PER",CO:"COL",EC:"ECU",HN:"HND",PA:"PAN",CN:"CHN",HK:"HKG",TW:"TWN",KR:"KOR",JP:"JPN",PH:"PHL",IL:"ISR",EU:"DEU",AJ:"AUS",JA:"ZAF",CS:"RUS"};
@@ -124,43 +193,22 @@ var ci=area&0x7F,lc=(area>>7)&0x1F,hw=(area>>12)&0xF;
 var lcName=LC[lc]||"US",hwName=HW[hw]||"US";
 var cc=(area===3642)?"UKR":(COUNTRY[lcName]||lcName);
 var lg=(area===3642)?"langSelCS":(LANGGRP[lcName]||"langSel"+lcName);
-console.log("[+] Decoded: ci="+ci+" lang="+lcName+" hw="+hwName+" country="+cc);
-var pb=require("palmbus"),h=createHandle(pb);
-h.call("luna://com.webos.service.config/setConfigs",
-  JSON.stringify({configs:{"tv.model.languageCountrySel":lcName,"tv.model.hwSettingGroup":hwName,"tv.model.continentIndx":ci}}))
-.on("response",function(m){console.log("[+] configd: "+m.payload());});
-setTimeout(function(){
-  h.call("luna://com.webos.settingsservice/setSystemSettings",
-    JSON.stringify({category:"option",settings:{country:cc,smartServiceCountryCode3:cc,localeCountryGroup:lg}}))
-  .on("response",function(m){
-    console.log("[+] settings: "+m.payload());
-    var r=JSON.parse(m.payload());process.exit(r.returnValue?0:1);
-  });
-},500);
-setTimeout(function(){console.error("[-] Settings timed out");process.exit(1);},5000);'
+console.log([ci,lcName,hwName,cc,lg].join("|"));
+' "$AREA")" || return 1
+  IFS='|' read -r CI LC_NAME HW_NAME CC LANG_GROUP <<EOF
+$REGION_META
+EOF
+  if [ -z "$CI" ] || [ -z "$LC_NAME" ] || [ -z "$HW_NAME" ] || [ -z "$CC" ] || [ -z "$LANG_GROUP" ]; then
+    echo '[-] Area-code mapping failed.' >&2
+    return 1
+  fi
+  echo "[+] Decoded: ci=$CI lang=$LC_NAME hw=$HW_NAME country=$CC"
+  set_config_values "$LC_NAME" "$HW_NAME" "$CI" || return 1
+  set_service_country "$CC" "$LANG_GROUP"
 }
 
-# Set just the user-facing service country; does NOT rewrite Area Option.
 set_country_ukr() {
-  # This luna-send endpoint was verified on the LG webOS 26 TV in the field.
-  # Fall back to the original palmbus approach where luna-send is unavailable.
-  if command -v luna-send >/dev/null 2>&1; then
-    RESPONSE="$(luna-send -n 1 -f \
-      luna://com.webos.settingsservice/setSystemSettings \
-      '{"category":"option","settings":{"country":"UKR","smartServiceCountryCode3":"UKR","localeCountryGroup":"langSelCS"}}')" || return 1
-    printf '%s\n' "$RESPONSE"
-    printf '%s\n' "$RESPONSE" | grep -Eq '"returnValue"[[:space:]]*:[[:space:]]*true'
-    return $?
-  fi
-  node -e "$NODE_BOOTSTRAP"'
-var pb=require("palmbus"),h=createHandle(pb);
-h.call("luna://com.webos.settingsservice/setSystemSettings",
-  JSON.stringify({category:"option",settings:{country:"UKR",smartServiceCountryCode3:"UKR",localeCountryGroup:"langSelCS"}}))
-.on("response",function(m){
-  console.log("[+] settings: "+m.payload());
-  var r=JSON.parse(m.payload());process.exit(r.returnValue?0:1);
-});
-setTimeout(function(){console.error("[-] Settings timed out");process.exit(1);},5000);'
+  set_service_country UKR langSelCS
 }
 
 reboot_tv() {
@@ -172,40 +220,48 @@ h.call("luna://com.webos.service.sleep/shutdown/machineReboot",
 setTimeout(function(){process.exit(0);},3000);'
 }
 
-verify() {
+# Verify NVRAM/factorymanager/configd via the existing working palmbus code.
+# Verify country settings separately via luna-send so we get the correct LS2
+# permissions even when palmbus.Handle gets "Access denied".
+verify_core() {
   node -e "$NODE_BOOTSTRAP"'
 var pb=require("palmbus"),h=createHandle(pb);
-h.call("luna://com.webos.service.lowlevelstorage/getData",
-  JSON.stringify({dbgroups:[{dbid:"factory",items:["contiArea2All"]}]}))
-.on("response",function(m){console.log("NVRAM:          "+m.payload());});
-setTimeout(function(){
-  h.call("luna://com.webos.service.factorymanager/getFactoryOpt",
-    JSON.stringify({keys:["contiArea2All"],subscribe:false}))
-  .on("response",function(m){console.log("factorymanager: "+m.payload());});
-},500);
-setTimeout(function(){
-  h.call("luna://com.webos.service.config/getConfigs",
-    JSON.stringify({configNames:["tv.model.languageCountrySel","tv.model.hwSettingGroup","tv.model.continentIndx"]}))
-  .on("response",function(m){console.log("configd:        "+m.payload());});
-},1000);
-setTimeout(function(){
-  h.call("luna://com.webos.settingsservice/getSystemSettings",
-    JSON.stringify({category:"option",keys:["country","smartServiceCountryCode3","localeCountryGroup"]}))
-  .on("response",function(m){
-    console.log("settings:       "+m.payload());
-    var r=JSON.parse(m.payload());process.exit(r.returnValue?0:1);
+function request(uri,params,label,callback){
+  h.call(uri,JSON.stringify(params)).on("response",function(m){
+    console.log(label+m.payload());
+    try { callback(JSON.parse(m.payload())); }
+    catch(e) { console.error("[-] Invalid response for "+label+": "+e.message);process.exit(1); }
   });
-},1500);
-setTimeout(function(){console.error("[-] Verify timed out");process.exit(1);},6000);'
+}
+request("luna://com.webos.service.lowlevelstorage/getData",
+  {dbgroups:[{dbid:"factory",items:["contiArea2All"]}]},"NVRAM:          ",function(nv){
+  if(!nv.returnValue){process.exit(1);return;}
+  var area=String(nv.dbgroups[0].items.contiArea2All);
+  request("luna://com.webos.service.factorymanager/getFactoryOpt",
+    {keys:["contiArea2All"],subscribe:false},"factorymanager: ",function(fm){
+    if(fm.returnValue && String(fm.contiArea2All)!==area){
+      console.error("[!] WARNING: factorymanager differs from NVRAM; may need a normal reboot.");
+    }
+    request("luna://com.webos.service.config/getConfigs",
+      {configNames:["tv.model.languageCountrySel","tv.model.hwSettingGroup","tv.model.continentIndx"]},
+      "configd:        ",function(cf){ process.exit(cf.returnValue?0:1); });
+  });
+});
+setTimeout(function(){console.error("[-] Verify core timed out");process.exit(1);},8000);'
+}
+
+verify() {
+  verify_core || return 1
+  read_country_settings
 }
 
 usage() {
   cat <<'HELP'
 Usage: change_region.sh <read|verify|3642|country-ukr|reboot|AREA_CODE>
   read          Read current NVRAM area code (no changes)
-  verify        Read NVRAM, factorymanager, configd and service-country settings
+  verify        Read NVRAM, factorymanager, configd and country via luna-send
   3642          Set Area Option CS/EU and attempt UKR service country
-  country-ukr   Set UKR service country only; DO NOT rewrite NVRAM
+  country-ukr   Set and verify UKR service country; DO NOT rewrite NVRAM
   reboot        Normal reboot (NOT factory reset)
   AREA_CODE     Set another decimal area code (risk: check compatibility)
 HELP
@@ -230,10 +286,6 @@ case "${1:-}" in
       set_configd_us || exit $?
     else
       set_configd "$1" || exit $?
-      if [ "$1" = '3642' ]; then
-        echo 'Confirming Ukraine service country via luna-send/LS2...'
-        set_country_ukr || { echo '[-] UKR settings confirmation failed; verify manually.' >&2; exit 1; }
-      fi
     fi
     echo 'Done. Verify before and after a normal reboot; never factory reset as a routine step.'
     ;;
